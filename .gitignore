@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.whl
+
+# Virtual Environment
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# Output files
+output/
+*.tdms
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# Virtual environment binaries (exclude venv binaries but keep project dependencies)
+venv/**/*.dll
+venv/**/*.lib
+venv/**/*.pyd
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak
+
