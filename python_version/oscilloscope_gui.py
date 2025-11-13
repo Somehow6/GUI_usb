@@ -17,6 +17,8 @@ import time
 import os
 
 from ft2232_device import FT2232Device
+from serial_manager import SerialManager
+from serial_control_widget import SerialControlWidget
 
 
 class ADCMode(Enum):
@@ -279,6 +281,13 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         os.makedirs(self.tdms_save_directory, exist_ok=True)
         self.tdms_sample_count = 0
         
+        # Serial Manager for FPGA UART control
+        self.serial_manager = SerialManager()
+        
+        # Serial-USB coordination flags
+        self.wait_for_first_usb_data = False
+        self.test_number = self._load_test_number()
+        
         # Device - 初始化为 None
         self.device = None
         self.acq_thread = None
@@ -292,6 +301,10 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         
         # Setup UI
         self.setup_ui()
+        
+        # Connect serial-USB coordination signals
+        self.serial_control.start_test_clicked.connect(self.on_start_test_requested)
+        self.serial_manager.test_done_received.connect(self.on_test_done_received)
         
         # 显示未连接提示
         self.show_no_device_message()
@@ -454,21 +467,11 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         
         splitter.addWidget(self.plot_time)
         
-        # FFT plot - Single channel
-        self.plot_fft = pg.PlotWidget(title="CH1 FFT Spectrum")
-        self.plot_fft.setLabel('left', 'Magnitude', units='dBFS')
-        self.plot_fft.setLabel('bottom', 'Frequency', units='kHz')
-        self.plot_fft.showGrid(x=True, y=True, alpha=0.3)
-        self.plot_fft.setLogMode(x=False, y=False)
+        # Serial control panel (replaces FFT)
+        self.serial_control = SerialControlWidget(self.serial_manager)
+        splitter.addWidget(self.serial_control)
         
-        self.curve_fft = self.plot_fft.plot(
-            pen=pg.mkPen(color='y', width=1.5),
-            skipFiniteCheck=True
-        )
-        
-        splitter.addWidget(self.plot_fft)
-        
-        # Set initial sizes
+        # Set initial sizes (time domain 60%, serial control 40%)
         splitter.setSizes([600, 400])
         
         return splitter
@@ -480,6 +483,12 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         
         if self.paused:
             return
+        
+        # Auto-start TDMS recording when first USB data arrives after START_TEST
+        if self.wait_for_first_usb_data:
+            self.wait_for_first_usb_data = False
+            self.start_tdms_recording_auto()
+            print("[AUTO] First USB data received, TDMS recording started")
         
         # 流式写入TDMS（保存原始字节流，未解析）
         if self.tdms_recording and self.tdms_writer:
@@ -602,37 +611,6 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         print("Calling curve_time.setData...")
         self.curve_time.setData(time_axis, voltage)
         print("curve_time.setData completed")
-        
-        # Update FFT plot
-        self.update_fft(voltage)
-    
-    def update_fft(self, data):
-        """Update FFT spectrum plot"""
-        
-        N = len(data)
-        if N < 128:
-            return
-        
-        # Use power of 2 for FFT
-        N_fft = 2 ** int(np.log2(N))
-        data = data[:N_fft]
-        
-        # Apply Hanning window
-        window = np.hanning(N_fft)
-        windowed = data * window
-        
-        # Compute FFT
-        fft_vals = np.fft.rfft(windowed)
-        fft_mag = np.abs(fft_vals)
-        
-        # Convert to dB
-        fft_db = 20 * np.log10(fft_mag + 1e-10)
-        
-        # Frequency axis (kHz)
-        freqs = np.fft.rfftfreq(N_fft, 1.0 / self.SAMPLE_RATE) / 1000.0
-        
-        # Update plot (skip DC)
-        self.curve_fft.setData(freqs[1:], fft_db[1:])
     
     def on_statistics(self, stats):
         """Update statistics display"""
@@ -681,7 +659,6 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         self.data_buffer.clear()
         self.device.clear_buffer()
         self.curve_time.setData([], [])
-        self.curve_fft.setData([], [])
         self.statusBar().showMessage("Buffers cleared", 2000)
     
     def on_record_clicked(self, checked):
@@ -955,6 +932,118 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
         if hasattr(self, 'no_device_label'):
             self.no_device_label.hide()
     
+    def on_start_test_requested(self):
+        """Handle START_TEST command from serial control - prepare for auto TDMS recording"""
+        # Set flag to wait for first USB data
+        self.wait_for_first_usb_data = True
+        self.statusBar().showMessage("等待FPGA开始发送数据...", 5000)
+        print("[SERIAL] START_TEST command sent, waiting for USB data...")
+    
+    def start_tdms_recording_auto(self):
+        """Automatically start TDMS recording when USB data arrives"""
+        if self.tdms_recording:
+            # Already recording
+            return
+        
+        try:
+            from nptdms import TdmsWriter, RootObject, GroupObject, ChannelObject
+            
+            # Generate filename: test_001_20250112_143025.tdms
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"test_{self.test_number:03d}_{timestamp}.tdms"
+            filepath = os.path.join(self.tdms_save_directory, filename)
+            
+            # Create TDMS file and write metadata
+            root = RootObject(properties={
+                "Device": "FT2232H",
+                "Sample_Rate_Hz": self.SAMPLE_RATE,
+                "ADC_Resolution_bits": 12,
+                "Voltage_Min_V": self.VMIN,
+                "Voltage_Max_V": self.VMAX,
+                "Start_Time": datetime.now().isoformat(),
+                "Test_Number": self.test_number
+            })
+            
+            self.tdms_file = open(filepath, 'wb')
+            self.tdms_writer = TdmsWriter(self.tdms_file)
+            self.tdms_writer.write_segment([root])
+            
+            self.tdms_recording = True
+            self.tdms_sample_count = 0
+            self.record_tdms_btn.setChecked(True)
+            self.record_tdms_btn.setText("⏹ Stop TDMS")
+            
+            self.statusBar().showMessage(f"自动录制: {filename}")
+            print(f"[AUTO] TDMS recording started: {filepath}")
+            
+        except Exception as e:
+            error_msg = f"无法自动启动TDMS录制: {e}"
+            print(f"[ERROR] {error_msg}")
+            self.statusBar().showMessage(error_msg, 5000)
+            if self.tdms_file:
+                self.tdms_file.close()
+                self.tdms_file = None
+    
+    def on_test_done_received(self, sample_count):
+        """Handle TEST_DONE response from FPGA"""
+        print(f"[SERIAL] TEST_DONE received: {sample_count} samples")
+        
+        # Auto-stop TDMS recording
+        if self.tdms_recording:
+            self.stop_tdms_recording()
+            print("[AUTO] TDMS recording stopped")
+        
+        # Increment test number and save
+        self.test_number += 1
+        self._save_test_number(self.test_number)
+        
+        # Show completion message
+        QtWidgets.QMessageBox.information(
+            self,
+            "测试完成",
+            f"数据采集已完成！\n\n"
+            f"FPGA报告样本数: {sample_count}\n"
+            f"TDMS文件已保存\n"
+            f"测试编号已递增至: {self.test_number:03d}"
+        )
+        
+        self.statusBar().showMessage(f"测试完成: {sample_count} 样本", 5000)
+    
+    def _load_test_number(self):
+        """
+        Load test number from configuration file
+        
+        Returns:
+            Test number (default 1 if file doesn't exist)
+        """
+        config_file = os.path.join(self.tdms_save_directory, '.test_number')
+        try:
+            if os.path.exists(config_file):
+                with open(config_file, 'r') as f:
+                    number = int(f.read().strip())
+                    print(f"[CONFIG] Loaded test number: {number}")
+                    return number
+        except Exception as e:
+            print(f"[CONFIG] Failed to load test number: {e}")
+        
+        print("[CONFIG] Using default test number: 1")
+        return 1
+    
+    def _save_test_number(self, number):
+        """
+        Save test number to configuration file
+        
+        Args:
+            number: Test number to save
+        """
+        config_file = os.path.join(self.tdms_save_directory, '.test_number')
+        try:
+            with open(config_file, 'w') as f:
+                f.write(str(number))
+            print(f"[CONFIG] Saved test number: {number}")
+        except Exception as e:
+            print(f"[CONFIG] Failed to save test number: {e}")
+    
     def closeEvent(self, event):
         """Handle window close"""
         
@@ -971,9 +1060,14 @@ class OscilloscopeWindow(QtWidgets.QMainWindow):
             self.acq_thread.stop()
             self.acq_thread.wait(2000)
         
-        # Close device
+        # Close USB device
         if hasattr(self, 'device') and self.device:
             self.device.close()
+        
+        # Close serial port
+        if hasattr(self, 'serial_manager') and self.serial_manager:
+            self.serial_manager.disconnect()
+            print("[CLEANUP] Serial port closed")
         
         event.accept()
 
